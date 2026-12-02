@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/bbaldino/webfetch/compare/v0.7.0...v0.8.0) (2026-12-02)
+
+
+### Features
+
+* Reddit tier using Reddit's own server-rendered page ([afd128b](https://github.com/bbaldino/webfetch/commit/afd128bb16f2673b335479645f39c417455de1d2))
+
 ## [0.7.0](https://github.com/bbaldino/webfetch/compare/v0.6.0...v0.7.0) (2026-10-01)
 
 
