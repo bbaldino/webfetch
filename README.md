@@ -18,8 +18,20 @@ For each URL, `fetch_page` runs a tiered strategy and learns per-domain which on
    `.json` endpoint → `old.reddit.com` → SSR HTML), resolving `/s/` share links first. See
    [`src/reddit.ts`](src/reddit.ts).
 
+   Since November 2026 Reddit is moving to logged-in-only: RSS is gone (404), `.json` 403s, and
+   Redlib's anonymous token gets 403s. The tier that still works goes **first**: Reddit's own
+   server-rendered page (`reddit-shreddit`, [`src/shreddit.ts`](src/shreddit.ts)). It passes
+   Reddit's JavaScript challenge (a hidden form whose `solution` is the token doubled —
+   recognized by pattern, never evaluated; if Reddit changes it the tier fails and the chain
+   falls through) and fetches the post's **slug** URL (`/r/<sub>/comments/<id>/<slug>/`) — the
+   bare `/comments/<id>/` form gets an empty logged-out shell, so a missing slug is found via the
+   `/comments/<id>/` redirect. You get the post plus Reddit's first page of comments (nested,
+   with scores, and a `(showing N of M comments)` note); comment permalinks map to their post,
+   and subreddit listings render the server-rendered posts plus one "more posts" page. No
+   account or credentials are involved.
+
    When `WEBFETCH_REDLIB_URL` points at a self-hosted
-   [Redlib](https://github.com/redlib-org/redlib) instance, it's tried **first**, for post
+   [Redlib](https://github.com/redlib-org/redlib) instance, it's tried next, for post
    URLs and subreddit listings: full nested comment threads (with scores), not just the ~20
    flat comments RSS gives, plus subreddit listings the rest of the chain can't fetch at all.
    Links back to Reddit itself are rewritten to `reddit.com`; links to Reddit's media hosts
@@ -252,14 +264,14 @@ need a tweak on a first real build.
 
 ## Configuration
 
-| Env var                      | Default              | Meaning                                                                                                                 |
-| ---------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `PORT`                       | `9000`               | REST listen port.                                                                                                       |
-| `WEBFETCH_DB`                | `:memory:`           | SQLite path for the per-domain method-learning store.                                                                   |
-| `WEBFETCH_HEADLESS`          | `true`               | Set `false` to launch Camoufox headed (local debugging).                                                                |
-| `WEBFETCH_MAX_SESSIONS`      | `3`                  | Max concurrent `/sessions`; `POST /sessions` past the cap is `429`.                                                     |
-| `WEBFETCH_SESSION_TTL_MS`    | `300000`             | Idle timeout (ms) for a session; each op resets the timer.                                                              |
-| `WEBFETCH_MCP_ALLOWED_HOSTS` | LAN hostnames        | Comma-separated `Host` values `/mcp` accepts (DNS-rebinding protection).                                                |
-| `WEBFETCH_MCP_DNS_REBINDING` | `true`               | Set `false`/`0` to disable the `/mcp` Host check (e.g. behind a reverse proxy).                                         |
-| `WEBFETCH_COOKIE_JAR`        | `/data/cookies.json` | Path to the cookie jar (see [Sites behind bot protection](#sites-behind-bot-protection)).                               |
-| `WEBFETCH_REDLIB_URL`        | unset                | Self-hosted Redlib base URL (e.g. `http://redlib:8080`); first Reddit tier when set. See [Reddit chain](#what-it-does). |
+| Env var                      | Default              | Meaning                                                                                                                  |
+| ---------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `PORT`                       | `9000`               | REST listen port.                                                                                                        |
+| `WEBFETCH_DB`                | `:memory:`           | SQLite path for the per-domain method-learning store.                                                                    |
+| `WEBFETCH_HEADLESS`          | `true`               | Set `false` to launch Camoufox headed (local debugging).                                                                 |
+| `WEBFETCH_MAX_SESSIONS`      | `3`                  | Max concurrent `/sessions`; `POST /sessions` past the cap is `429`.                                                      |
+| `WEBFETCH_SESSION_TTL_MS`    | `300000`             | Idle timeout (ms) for a session; each op resets the timer.                                                               |
+| `WEBFETCH_MCP_ALLOWED_HOSTS` | LAN hostnames        | Comma-separated `Host` values `/mcp` accepts (DNS-rebinding protection).                                                 |
+| `WEBFETCH_MCP_DNS_REBINDING` | `true`               | Set `false`/`0` to disable the `/mcp` Host check (e.g. behind a reverse proxy).                                          |
+| `WEBFETCH_COOKIE_JAR`        | `/data/cookies.json` | Path to the cookie jar (see [Sites behind bot protection](#sites-behind-bot-protection)).                                |
+| `WEBFETCH_REDLIB_URL`        | unset                | Self-hosted Redlib base URL (e.g. `http://redlib:8080`); second Reddit tier when set. See [Reddit chain](#what-it-does). |

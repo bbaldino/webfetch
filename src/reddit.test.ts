@@ -8,7 +8,9 @@ import {
   fetchReddit,
   tryRedlib,
   redlibTarget,
+  tryShreddit,
 } from './reddit.js'
+import { CHALLENGE_PAGE, LISTING_PAGE, POST_PAGE } from './shreddit.fixtures.js'
 
 // A minimal but structurally-faithful Reddit per-post Atom feed: feed title is
 // "<post> : <sub>", the first <entry> is the post (selftext in <content>), and
@@ -221,13 +223,15 @@ describe('fetchReddit with Redlib', () => {
   })
   const CANON = 'https://www.reddit.com/r/t/comments/1/x/'
 
-  it('tries Redlib first when WEBFETCH_REDLIB_URL is set', async () => {
+  it('tries Redlib right after the shreddit page when WEBFETCH_REDLIB_URL is set', async () => {
     vi.stubEnv('WEBFETCH_REDLIB_URL', 'http://redlib:8080/')
     const spy = mockFetch(200, REDLIB_POST)
     const r = await fetchReddit(CANON)
     expect(r.method).toBe('reddit-redlib')
-    expect(spy).toHaveBeenCalledTimes(1)
-    expect(spy.mock.calls[0][0]).toBe('http://redlib:8080/r/t/comments/1/x/')
+    expect(spy.mock.calls.map(([u]) => String(u))).toEqual([
+      'https://www.reddit.com/r/t/comments/1/x/',
+      'http://redlib:8080/r/t/comments/1/x/',
+    ])
   })
 
   it('falls through to the existing chain when Redlib fails', async () => {
@@ -239,7 +243,7 @@ describe('fetchReddit with Redlib', () => {
     })
     const r = await fetchReddit(CANON)
     expect(r.method).toBe('reddit-rss')
-    expect(String(spy.mock.calls[0][0])).toContain('redlib:8080')
+    expect(String(spy.mock.calls[1][0])).toContain('redlib:8080')
   })
 
   it('never contacts Redlib when WEBFETCH_REDLIB_URL is unset, matching the exact pre-Redlib call list', async () => {
@@ -250,8 +254,9 @@ describe('fetchReddit with Redlib', () => {
       const spy = mockFetch(200, SAMPLE_RSS)
       const r = await fetchReddit(CANON)
       expect(r.method).toBe('reddit-rss')
-      // Exactly the pre-Redlib chain: the RSS URL, once, nothing else.
+      // Reddit's own page, then the pre-Redlib chain: the RSS URL, once, nothing else.
       expect(spy.mock.calls.map(([u]) => String(u))).toEqual([
+        'https://www.reddit.com/r/t/comments/1/x/',
         'https://www.reddit.com/r/t/comments/1/x.rss',
       ])
     } finally {
@@ -349,5 +354,88 @@ describe('fetchReddit Redlib fall-through (M10)', () => {
     expect(withRedlib.error).toBe(withoutRedlib.error)
     expect(withRedlib.method).toBe(withoutRedlib.method)
     expect(withRedlib.method).toBe('reddit-feedfetcher')
+  })
+})
+
+describe('looksBlocked: captcha page', () => {
+  it("treats Reddit's 'Prove your humanity' page as blocked", () => {
+    const page = `<html><head><title>Reddit - Prove your humanity</title></head><body>${'x'.repeat(300)}</body></html>`
+    expect(looksBlocked(200, page)).toBe(true)
+  })
+})
+
+describe('tryShreddit', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  /** Routes by URL; records each request's URL and Cookie header. */
+  function mockReddit(routes: Record<string, () => Response>) {
+    const calls: Array<{ url: string; cookie: string }> = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, cookie: headers.get('cookie') ?? '' })
+      const route = Object.keys(routes).find((prefix) => url.startsWith(prefix))
+      return route ? routes[route]() : new Response('', { status: 404 })
+    })
+    return calls
+  }
+  const html = (body: string, headers: Record<string, string> = {}) =>
+    new Response(body, { status: 200, headers })
+
+  it('resolves a bare post URL to its slug, passes the challenge, and parses the post', async () => {
+    const calls = mockReddit({
+      'https://www.reddit.com/comments/1/': () =>
+        new Response(null, { status: 301, headers: { location: '/r/t/comments/1/x/' } }),
+      'https://www.reddit.com/r/t/comments/1/x/?': () => html(POST_PAGE),
+      'https://www.reddit.com/r/t/comments/1/x/': () =>
+        html(CHALLENGE_PAGE, { 'set-cookie': 'edgebucket=eb; Path=/' }),
+    })
+    const r = await tryShreddit('https://www.reddit.com/r/t/comments/1/')
+    expect(r.ok).toBe(true)
+    expect(r.method).toBe('reddit-shreddit')
+    expect(r.finalUrl).toBe('https://www.reddit.com/r/t/comments/1/x/')
+    expect(r.content).toContain('[u/alice · 11 points]')
+    const solved = calls.find((c) => c.url.includes('solution='))!
+    expect(new URL(solved.url).searchParams.get('solution')).toBe('abc123abc123')
+    // The challenge's cookies go back with the solution.
+    expect(solved.cookie).toContain('edgebucket=eb')
+  })
+
+  it('maps a comment permalink to its post page', async () => {
+    const calls = mockReddit({ 'https://www.reddit.com/r/t/comments/1/x/': () => html(POST_PAGE) })
+    const r = await tryShreddit('https://www.reddit.com/r/t/comments/1/x/abc/')
+    expect(r.ok).toBe(true)
+    expect(calls.map((c) => c.url)).toEqual(['https://www.reddit.com/r/t/comments/1/x/'])
+  })
+
+  it('fails (so the chain falls through) on the logged-out shell', async () => {
+    mockReddit({
+      'https://www.reddit.com/r/t/comments/1/x/': () =>
+        html('<html><body><shreddit-app></shreddit-app></body></html>'),
+    })
+    const r = await tryShreddit('https://www.reddit.com/r/t/comments/1/x/')
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/no post/)
+  })
+
+  it('fails when the slug cannot be resolved', async () => {
+    mockReddit({ 'https://www.reddit.com/comments/1/': () => new Response('', { status: 404 }) })
+    const r = await tryShreddit('https://www.reddit.com/r/t/comments/1/')
+    expect(r.ok).toBe(false)
+    expect(r.error).toMatch(/slug/)
+  })
+
+  it('renders a listing plus its "more posts" partial, keeping the query', async () => {
+    const calls = mockReddit({
+      'https://www.reddit.com/r/t/top/?t=week': () => html(LISTING_PAGE),
+      'https://www.reddit.com/svc/shreddit/community-more-posts/': () =>
+        html(LISTING_PAGE.replace(/First/g, 'Third').replace(/Second/g, 'Fourth')),
+    })
+    const r = await tryShreddit('https://old.reddit.com/r/t/top/?t=week')
+    expect(r.ok).toBe(true)
+    expect(r.title).toBe('r/t')
+    expect(r.content.match(/^- /gm)).toHaveLength(4)
+    expect(r.content).toContain('- Fourth')
+    expect(calls).toHaveLength(2)
   })
 })

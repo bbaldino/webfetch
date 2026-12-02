@@ -1,7 +1,9 @@
 /**
- * Reddit-aware fetching. When WEBFETCH_REDLIB_URL is set, a self-hosted Redlib
- * instance is tried first (full nested comment threads and subreddit listings);
- * any failure falls through to the existing chain. Reddit blocks default fetch
+ * Reddit-aware fetching. Reddit's own server-rendered page is tried first
+ * (tryShreddit: solve the JS challenge, fetch the slug URL). Then, when
+ * WEBFETCH_REDLIB_URL is set, a self-hosted Redlib instance (full nested comment
+ * threads, but Reddit 403s it for logged-out use since Nov 2026); any failure
+ * falls through to the older chain. Reddit blocks default fetch
  * UAs but accepts:
  *   1. <canonical>.json + Chrome UA → structured JSON with post + comments
  *   2. old.reddit.com/<path> + Chrome UA → SSR HTML fallback
@@ -11,6 +13,12 @@
  * (/r/<sub>/comments/<id>/<slug>/) before any of these tricks work.
  */
 import { parseRedlibListing, parseRedlibPost } from './redlib.js'
+import {
+  parseShredditPost,
+  shredditListingPosts,
+  shredditMorePostsUrl,
+  solveChallenge,
+} from './shreddit.js'
 
 const CHROME_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.7632.109 Safari/537.36'
@@ -408,6 +416,7 @@ export function looksBlocked(status: number, body: string): boolean {
   if (body.trim().length < 200) return true
   const title = (body.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '').trim()
   if (/^Welcome to Reddit/i.test(title)) return true
+  if (/^Reddit - Prove your humanity/i.test(title)) return true
   if (/blocked by network security|whoa there, pardner/i.test(body.slice(0, 4000))) return true
   return false
 }
@@ -543,6 +552,128 @@ export function redlibTarget(
   return null
 }
 
+const SAFARI_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'
+const POST_ID_RE = /^\/r\/([^/]+)\/comments\/([a-z0-9]+)(?:\/([^/]*))?(\/.*)?$/i
+
+/** A cookie-carrying fetcher for one shreddit fetch, solving Reddit's JS challenge on the way. */
+function shredditSession() {
+  const jar = new Map<string, string>()
+  async function get(url: string): Promise<{ status: number; html: string; location: string }> {
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': SAFARI_UA,
+        Accept: 'text/html,application/xhtml+xml',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; '),
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    })
+    for (const c of response.headers.getSetCookie()) {
+      const pair = c.split(';')[0]
+      const eq = pair.indexOf('=')
+      if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1))
+    }
+    const location = response.headers.get('location') ?? ''
+    return { status: response.status, html: await response.text(), location }
+  }
+  /** GET, passing Reddit's JS challenge if it answers with one. */
+  async function page(url: string) {
+    const first = await get(url)
+    const solved = first.status === 200 ? solveChallenge(first.html, url) : null
+    return solved ? get(solved) : first
+  }
+  return { page }
+}
+
+/**
+ * Reddit serves a post's content only on its canonical slug URL
+ * (/r/<sub>/comments/<id>/<slug>/); the bare /comments/<id>/ form gets an empty
+ * shell. /comments/<id>/ without the subreddit redirects to the slug URL, so
+ * that's how a missing slug is found. Comment permalinks (…/comment/<cid>/ or
+ * …/<slug>/<cid>/) get the shell too, so they map to their post's page.
+ */
+async function postPath(
+  session: ReturnType<typeof shredditSession>,
+  path: string,
+): Promise<string> {
+  const m = path.match(POST_ID_RE)
+  if (!m) return path
+  if (m[3] && m[3] !== 'comment') return `/r/${m[1]}/comments/${m[2]}/${m[3]}/`
+  const r = await session.page(`https://www.reddit.com/comments/${m[2]}/`)
+  const slugged = new URL(r.location || '/', 'https://www.reddit.com').pathname.match(POST_ID_RE)
+  if (!slugged?.[3] || slugged[3] === 'comment') throw new Error('could not resolve the post slug')
+  return `/r/${slugged[1]}/comments/${slugged[2]}/${slugged[3]}/`
+}
+
+/**
+ * Fetch Reddit's own server-rendered page (posts and subreddit listings) as a
+ * logged-out browser would: solve the JS challenge, and use the slug URL for
+ * posts. A post page renders the post and its first page of comments; a
+ * listing renders a few posts, plus one "more posts" partial is fetched.
+ * Anything without the expected content falls through to the next tier.
+ */
+export async function tryShreddit(canonical: string): Promise<RedditResult> {
+  const target = redlibTarget(canonical)
+  let redditUrl = toRedditCanonical(canonical, target)
+  const fail = (error: string): RedditResult => ({
+    ok: false,
+    content: '',
+    bytes: 0,
+    canonicalUrl: redditUrl,
+    finalUrl: redditUrl,
+    method: 'reddit-shreddit',
+    error,
+  })
+  if (!target) return fail('not a post or subreddit listing')
+  try {
+    const session = shredditSession()
+    if (target.kind === 'post') {
+      redditUrl = `https://www.reddit.com${await postPath(session, target.path)}`
+      const r = await session.page(redditUrl)
+      if (r.status !== 200) return fail(`HTTP ${r.status}`)
+      const parsed = parseShredditPost(r.html)
+      if (!parsed) return fail('page had no post (logged-out shell or challenge)')
+      return {
+        ok: true,
+        content: parsed.content,
+        bytes: r.html.length,
+        canonicalUrl: redditUrl,
+        finalUrl: redditUrl,
+        method: 'reddit-shreddit',
+        title: parsed.title,
+      }
+    }
+    const r = await session.page(redditUrl)
+    if (r.status !== 200) return fail(`HTTP ${r.status}`)
+    const posts = shredditListingPosts(r.html)
+    if (posts.length === 0) return fail('page had no posts')
+    const more = shredditMorePostsUrl(r.html)
+    if (more) {
+      try {
+        const next = await session.page(more)
+        if (next.status === 200) posts.push(...shredditListingPosts(next.html))
+      } catch {
+        // The first page alone is still a result.
+      }
+    }
+    const title = `r/${target.subreddit}`
+    const content = [`# ${title}`, '', ...posts].join('\n')
+    return {
+      ok: true,
+      content,
+      bytes: r.html.length,
+      canonicalUrl: redditUrl,
+      finalUrl: redditUrl,
+      method: 'reddit-shreddit',
+      title,
+    }
+  } catch (err) {
+    return fail((err as Error).message)
+  }
+}
+
 /** The www.reddit.com form of a URL (keeping the path + query Redlib was asked for). */
 function toRedditCanonical(url: string, target: { path: string } | null): string {
   try {
@@ -599,8 +730,9 @@ export async function tryRedlib(base: string, canonical: string): Promise<Reddit
 }
 
 /**
- * Fetch a Reddit URL. When WEBFETCH_REDLIB_URL is set, a self-hosted Redlib instance
- * is tried first: full nested comment threads and subreddit listings. Reddit walls
+ * Fetch a Reddit URL. Reddit's own server-rendered page goes first (tryShreddit).
+ * When WEBFETCH_REDLIB_URL is set, a self-hosted Redlib instance is next: full nested
+ * comment threads and subreddit listings. Reddit walls
  * the Chrome-UA .json/old.reddit endpoints, so the primary fallback path for a post is
  * its Atom feed fetched with the Google FeedFetcher UA (structured post + comments,
  * and less aggressively blocked). The scrape methods remain as ordered fallbacks after
@@ -613,6 +745,7 @@ export async function fetchReddit(url: string): Promise<RedditResult> {
   const isPost = toCanonicalPath(resolved) !== null
 
   const attempts: Array<() => Promise<RedditResult>> = []
+  attempts.push(() => tryShreddit(canonical)) // Reddit's own SSR page: post + first comments
   const redlib = process.env.WEBFETCH_REDLIB_URL
   if (redlib) attempts.push(() => tryRedlib(redlib, canonical)) // full threads + listings
   if (isPost) {

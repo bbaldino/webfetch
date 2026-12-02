@@ -62,7 +62,7 @@ const clean = (s: string) => s.replace(/\s+/g, ' ').trim()
  * vote count — Redlib then puts non-numeric text ("Hidden", "•") in the title
  * attribute instead of an integer.
  */
-function scorePoints(score: string | null | undefined): string {
+export function scorePoints(score: string | null | undefined): string {
   return score && /^-?\d+$/.test(score) ? `${score} points` : ''
 }
 
@@ -84,7 +84,7 @@ function preText(pre: HTMLElement): string {
 }
 
 /** Markdown-ish text of a `.md` block: links as "text (url)", paragraphs on their own lines. */
-function mdText(el: HTMLElement | null): string {
+export function mdText(el: HTMLElement | null): string {
   if (!el) return ''
   // Pull `<pre>` blocks out before structuredText runs, so their indentation
   // and newlines survive structuredText's whitespace collapsing. Each is
@@ -112,7 +112,14 @@ function mdText(el: HTMLElement | null): string {
     // set_content would otherwise parse as HTML and mangle.
     a.set_content(escapeHtml(label))
   }
-  let text = el.structuredText.trim()
+  // Per-line trim: source indentation inside block elements (Reddit's own pages
+  // are full of it) would otherwise lead each line. Code blocks are spliced in
+  // after this, so their indentation is untouched.
+  let text = el.structuredText
+    .split('\n')
+    .map((line) => line.trim())
+    .join('\n')
+    .trim()
   codeBlocks.forEach((code, i) => {
     text = text.replace(`\u0000PRE${i}\u0000`, () => '```\n' + code + '\n```')
   })
